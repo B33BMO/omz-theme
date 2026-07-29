@@ -1,0 +1,724 @@
+#!/usr/bin/env zsh
+#
+# omz-theme — a lite TUI theme selector for oh-my-zsh
+#
+#   • browse every installed theme (built-in + custom)
+#   • see a real, live-rendered preview of each prompt (colors, git status, all of it)
+#   • hit enter to write it to your .zshrc — with a backup
+#
+# https://github.com/B33BMO/omz-theme
+
+emulate zsh
+
+# Re-exec ourselves with `zsh -f` so nothing from the user's rc files can leak
+# into the picker: no plugins, no prompt hooks rewriting the terminal title, no
+# 800ms of oh-my-zsh startup on every helper invocation. Environment we actually
+# care about is carried across explicitly.
+if [[ -z ${OMZ_THEME_CLEAN-} ]]; then
+  export OMZ_THEME_CLEAN=1
+  export OMZ_THEME_ZSH=${ZSH:-$HOME/.oh-my-zsh}
+  export OMZ_THEME_CUSTOM=${ZSH_CUSTOM:-${ZSH:-$HOME/.oh-my-zsh}/custom}
+  export OMZ_THEME_ZDOTDIR=${ZDOTDIR:-$HOME}
+  exec zsh -f -- ${0:A} "$@"
+fi
+
+setopt extended_glob no_nomatch
+trap - DEBUG 2>/dev/null
+precmd_functions=(); preexec_functions=()
+
+typeset -g OMZ_THEME_VERSION=0.1.0
+typeset -g SELF=${0:A}
+
+# --------------------------------------------------------------------------
+# environment
+# --------------------------------------------------------------------------
+
+typeset -g ZSH=${OMZ_THEME_ZSH:-${ZSH:-$HOME/.oh-my-zsh}}
+typeset -g ZSH_CUSTOM=${OMZ_THEME_CUSTOM:-${ZSH_CUSTOM:-$ZSH/custom}}
+typeset -g ZSHRC=${OMZ_THEME_ZDOTDIR:-${ZDOTDIR:-$HOME}}/.zshrc
+typeset -g CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/omz-theme
+
+die() { print -u2 -- "omz-theme: $*"; exit 1 }
+
+# --------------------------------------------------------------------------
+# theme discovery
+# --------------------------------------------------------------------------
+
+# Fills the global $THEMES array. Custom themes shadow built-ins of the same
+# name, which is exactly how oh-my-zsh resolves them at load time.
+discover_themes() {
+  typeset -gA THEME_PATH=()
+  local f name
+  for f in $ZSH/themes/*.zsh-theme(N); do
+    name=${${f:t}%.zsh-theme}
+    THEME_PATH[$name]=$f
+  done
+  for f in $ZSH_CUSTOM/themes/*.zsh-theme(N) $ZSH_CUSTOM/**/*.zsh-theme(N); do
+    name=${${f:t}%.zsh-theme}
+    THEME_PATH[$name]=$f
+  done
+  typeset -ga THEMES=(${(kon)THEME_PATH})
+  (( $#THEMES )) || die "no themes found under $ZSH/themes or $ZSH_CUSTOM"
+}
+
+current_theme() {
+  local line
+  [[ -r $ZSHRC ]] || { print -r -- ""; return }
+  line=$(command grep -m1 '^[[:space:]]*ZSH_THEME=' -- $ZSHRC 2>/dev/null)
+  line=${line#*=}
+  print -r -- ${${line%%[[:space:]]#\#*}//[\"\']/}
+}
+
+# --------------------------------------------------------------------------
+# preview renderer
+#
+# Runs as a separate `zsh -f` process (see --render below) so that a broken or
+# exotic theme can't take the picker down with it. Each theme is sourced in its
+# own subshell against a fake $HOME containing a small dirty git repo, so themes
+# that show branch/status have something real to say.
+# --------------------------------------------------------------------------
+
+build_sandbox() {
+  local box=$CACHE/sandbox
+  local repo=$box/code/hello-world
+  [[ -d $repo/.git ]] && { print -r -- $box; return }
+  command mkdir -p $repo || die "cannot create $repo"
+  if (( $+commands[git] )); then
+    (
+      cd $repo || exit
+      command git init -q . 2>/dev/null || exit
+      command git symbolic-ref HEAD refs/heads/main 2>/dev/null
+      command git config user.email omz-theme@localhost
+      command git config user.name  "omz-theme"
+      command git config commit.gpgsign false
+      print -r -- "# hello" > README.md
+      command git add -A && command git commit -qm "initial commit"
+      # leave the tree dirty + an untracked file so status indicators show up
+      print -r -- "wip" >> README.md
+      print -r -- "scratch" > notes.txt
+    ) >/dev/null 2>&1
+  fi
+  print -r -- $box
+}
+
+# The child process. Prints, for every theme:
+#     @@T@@ <name>
+#     <rendered PROMPT, possibly several lines>
+#     @@R@@ <rendered RPROMPT>     (only if non-empty)
+render_all() {
+  local zshdir=$1 customdir=$2
+
+  command_not_found_handler() { return 0 }   # swallow plugin helpers we didn't load
+
+  # Themes call helpers that live in plugins we deliberately haven't loaded
+  # (ruby_prompt_info, virtualenv_prompt_info, …). Every such call makes zsh walk
+  # the whole $PATH before conceding it isn't a command — and on WSL2, where
+  # $PATH is half Windows drive paths, one miss can cost 200ms. So: trim the
+  # search path to what we actually need, and stub the usual suspects outright.
+  local gitbin=${$(whence -p git):h}
+  path=(${gitbin:-/usr/bin} /usr/local/bin /usr/bin /bin)
+
+  local helper
+  for helper in ruby rvm rbenv chruby virtualenv venv conda pyenv nvm node nodeenv \
+                hg svn bzr vi_mode toolbox terraform aws kubectl docker jenv \
+                haskell gradle asdf go rust battery; do
+    (( $+functions[${helper}_prompt_info] )) || functions[${helper}_prompt_info]=':'
+    (( $+functions[_${helper}_prompt_info] )) || functions[_${helper}_prompt_info]=':'
+  done
+
+  autoload -Uz colors && colors
+  autoload -Uz vcs_info add-zsh-hook
+  setopt prompt_subst no_nomatch extended_glob
+
+  # Some themes size themselves against the terminal; without these, the padding
+  # arithmetic can go negative and hang on an absurd ${(l.…)} fill.
+  export COLUMNS=${COLUMNS:-100} LINES=${LINES:-24}
+
+  local f
+  for f in git.zsh theme-and-appearance.zsh spectrum.zsh vcs_info.zsh termsupport.zsh; do
+    source $zshdir/lib/$f 2>/dev/null
+  done
+
+  # Modern oh-my-zsh computes git info asynchronously; in a one-shot render the
+  # async buffer is always empty, so call the synchronous workers directly.
+  (( $+functions[_omz_git_prompt_info] ))   && git_prompt_info()   { _omz_git_prompt_info }
+  (( $+functions[_omz_git_prompt_status] )) && git_prompt_status() { _omz_git_prompt_status }
+
+  cd $HOME/code/hello-world 2>/dev/null || cd $HOME
+
+  # Recording a demo? $OMZ_THEME_DEMO_HOST rides in as $HOST, which zsh honours
+  # for %m/%M. %n resolves through getpwuid and ignores the environment, so the
+  # username gets swapped after the fact instead.
+  #
+  # `true` before each expansion is load-bearing: themes with a %? segment print
+  # whatever $? happens to be, and the preceding test would otherwise leave a 1
+  # behind and paint every preview with a bogus error indicator.
+  local demo_user=${OMZ_THEME_DEMO_USER-}
+  emit() {
+    local s=$1 out
+    if [[ -n $demo_user ]]; then
+      out=$(true; print -P -- "$s")
+      print -r -- "${out//$USERNAME/$demo_user}"
+    else
+      true
+      print -P -- "$s"
+    fi
+  }
+
+  typeset -A paths=()
+  for f in $zshdir/themes/*.zsh-theme(N); do paths[${${f:t}%.zsh-theme}]=$f; done
+  for f in $customdir/themes/*.zsh-theme(N) $customdir/**/*.zsh-theme(N); do
+    paths[${${f:t}%.zsh-theme}]=$f
+  done
+
+  local name
+  for name in ${(kon)paths}; do
+    print -r -- "@@T@@ $name"
+    (
+      PROMPT= RPROMPT= RPS1= PS1= precmd_functions=()
+      source ${paths[$name]} 2>/dev/null || exit 0
+      local fn
+      for fn in $precmd_functions; do $fn 2>/dev/null; done
+      # a few themes define a bare precmd() instead of registering a hook
+      (( $+functions[precmd] )) && precmd 2>/dev/null
+      emit "${PROMPT:-$PS1}"
+      local right=${RPROMPT:-$RPS1}
+      [[ -n $right ]] && print -rn -- "@@R@@ " && emit "$right"
+    ) 2>/dev/null
+  done
+}
+
+# Populate the global PREVIEW / RPREVIEW maps, from cache when it's still fresh.
+load_previews() {
+  local width=$1
+  local cache=$CACHE/previews-$width
+  # demo renders have a different hostname baked in — don't let them collide
+  # with the real cache
+  [[ -n ${OMZ_THEME_DEMO_HOST-}${OMZ_THEME_DEMO_USER-} ]] && cache=$cache-demo
+  local newest=($ZSH/themes/*.zsh-theme(Nom[1]) $ZSH_CUSTOM/**/*.zsh-theme(Nom[1]))
+
+  typeset -gA PREVIEW=() RPREVIEW=()
+
+  local fresh=0
+  if [[ -s $cache ]]; then
+    fresh=1
+    [[ -n ${newest[1]:-} && $cache -ot ${newest[1]} ]] && fresh=0
+    [[ $cache -ot $SELF ]] && fresh=0
+  fi
+
+  if (( ! fresh )); then
+    command mkdir -p $CACHE
+    local box=$(build_sandbox)
+    print -n -- "  rendering ${#THEMES} theme previews… "
+    local -a renv=(HOME=$box COLUMNS=$width LINES=24 TERM=${TERM:-xterm-256color})
+    [[ -n ${OMZ_THEME_DEMO_HOST-} ]] && renv+=(HOST=$OMZ_THEME_DEMO_HOST)
+    [[ -n ${OMZ_THEME_DEMO_USER-} ]] && renv+=(OMZ_THEME_DEMO_USER=$OMZ_THEME_DEMO_USER)
+    # stdin from /dev/null: a theme that reads input can't stall the render
+    command env $renv zsh -f -- $SELF --render $ZSH $ZSH_CUSTOM \
+      > $cache.tmp 2>/dev/null < /dev/null
+    command mv -f $cache.tmp $cache 2>/dev/null
+    print -- "done"
+  fi
+
+  local line name= body=() right=()
+  while IFS= read -r line; do
+    case $line in
+      '@@T@@ '*)
+        [[ -n $name ]] && { PREVIEW[$name]=${(F)body}; RPREVIEW[$name]=${(F)right} }
+        name=${line#'@@T@@ '}; body=(); right=()
+        ;;
+      '@@R@@ '*) right+=(${line#'@@R@@ '}) ;;
+      *) [[ -n $name ]] && body+=($line) ;;
+    esac
+  done < $cache
+  [[ -n $name ]] && { PREVIEW[$name]=${(F)body}; RPREVIEW[$name]=${(F)right} }
+}
+
+# --------------------------------------------------------------------------
+# ANSI-aware clipping
+#
+# Keeps SGR colour codes and charset switches, drops cursor movement and OSC
+# title sequences (some themes set the window title or nudge the cursor up a
+# line — great in a real prompt, chaos inside a TUI pane).
+# --------------------------------------------------------------------------
+
+clip_ansi() {
+  local s=$1 max=$2
+  local out= vis=0 i=1 n=${#1} c j fin
+  while (( i <= n )); do
+    c=${s[i]}
+    if [[ $c == $'\e' ]]; then
+      j=$((i + 1))
+      case ${s[j]:-} in
+        '[')
+          (( j++ ))
+          while (( j <= n )) && [[ ${s[j]} == [0-9\;\?\ ] ]]; do (( j++ )); done
+          fin=${s[j]:-}
+          [[ $fin == m ]] && out+=${s[i,j]}       # colours: keep. everything else: drop
+          ;;
+        ']')                                      # OSC — run to BEL or ST, keep nothing
+          while (( j <= n )); do
+            [[ ${s[j]} == $'\a' ]] && break
+            [[ ${s[j]} == $'\e' && ${s[j+1]:-} == '\' ]] && { (( j++ )); break }
+            (( j++ ))
+          done
+          ;;
+        '('|')'|'*'|'+') out+=${s[i,j+1]}; (( j++ )) ;;   # charset switch: keep
+        *) ;;
+      esac
+      i=$((j + 1)); continue
+    fi
+    [[ $c == $'\r' || $c == $'\a' ]] && { (( i++ )); continue }
+    (( vis >= max )) && break
+    out+=$c; (( vis++, i++ ))
+  done
+  REPLY=$out
+  REPLY_WIDTH=$vis
+}
+
+# --------------------------------------------------------------------------
+# terminal plumbing
+# --------------------------------------------------------------------------
+
+typeset -g STTY_SAVE=
+typeset -gi ROWS=24 COLS=80
+
+term_size() {
+  local sz=(${=$(command stty size 2>/dev/null)})
+  ROWS=${sz[1]:-24}; COLS=${sz[2]:-80}
+  (( ROWS < 8 ))  && ROWS=8
+  (( COLS < 30 )) && COLS=30
+}
+
+term_enter() {
+  STTY_SAVE=$(command stty -g 2>/dev/null)
+  command stty -echo -icanon min 1 time 0 2>/dev/null
+  print -n $'\e[?1049h\e[?25l'
+}
+
+term_leave() {
+  print -n $'\e[?25h\e[?1049l'
+  [[ -n $STTY_SAVE ]] && command stty $STTY_SAVE 2>/dev/null
+  STTY_SAVE=
+}
+
+# --------------------------------------------------------------------------
+# TUI
+# --------------------------------------------------------------------------
+
+typeset -g  DIM=$'\e[38;5;242m' ACC=$'\e[38;5;44m' BOLD=$'\e[1m' OFF=$'\e[0m'
+typeset -g  SEL=$'\e[48;5;236m' GRN=$'\e[38;5;78m'
+
+typeset -ga VIEW=()          # currently visible (filtered) theme names
+typeset -g  FILTER=          # active substring filter
+typeset -gi CUR=1 TOP=1      # cursor index and scroll offset into VIEW
+typeset -g  SEARCHING=0
+typeset -g  CURRENT=         # theme currently set in .zshrc
+typeset -g  FLASH=           # transient status message
+
+refilter() {
+  local keep=${VIEW[CUR]:-}
+  if [[ -z $FILTER ]]; then
+    VIEW=($THEMES)
+  else
+    VIEW=(${(M)THEMES:#*${(L)FILTER}*})
+    if (( ! $#VIEW )); then
+      # fall back to a case-insensitive match on the raw names
+      local t; VIEW=()
+      for t in $THEMES; do [[ ${(L)t} == *${(L)FILTER}* ]] && VIEW+=($t); done
+    fi
+  fi
+  CUR=1
+  if [[ -n $keep ]]; then
+    local i=${VIEW[(I)$keep]}
+    (( i )) && CUR=$i
+  fi
+  clamp
+}
+
+clamp() {
+  (( CUR < 1 )) && CUR=1
+  (( CUR > $#VIEW )) && CUR=$#VIEW
+  (( $#VIEW == 0 )) && CUR=0
+}
+
+# layout: 2 header rows, list, separator, preview pane, footer
+typeset -gi LISTH=10 PVH=6
+
+layout() {
+  PVH=6
+  (( ROWS < 18 )) && PVH=4
+  (( ROWS < 14 )) && PVH=3
+  LISTH=$(( ROWS - 2 - 1 - PVH - 1 - 1 ))
+  (( LISTH < 1 )) && LISTH=1
+}
+
+spaces() { REPLY=${(l:$1:: :):-}; }
+
+typeset -g RULE= RULE_W=0
+rule() {
+  if (( RULE_W != COLS )); then
+    RULE=${(l:$COLS::─:):-}
+    RULE_W=$COLS
+  fi
+  REPLY="$DIM$RULE$OFF"
+}
+
+draw() {
+  layout
+  local buf= i name mark line
+  local inner=$(( COLS - 2 ))
+
+  # --- header ---------------------------------------------------------
+  buf+=$'\e[H\e[2K'"  ${BOLD}${ACC}omz-theme${OFF}  ${DIM}oh-my-zsh theme selector${OFF}"
+  local rhs="${DIM}current:${OFF} ${GRN}${CURRENT:-none}${OFF}"
+  clip_ansi "$rhs" $inner; local rw=$REPLY_WIDTH
+  buf+=$'\e['$(( COLS - rw ))'G'"$REPLY"
+
+  buf+=$'\n\e[2K'
+  if (( SEARCHING )); then
+    buf+="  ${ACC}/${OFF}${FILTER}${ACC}▏${OFF}"
+  elif [[ -n $FILTER ]]; then
+    buf+="  ${DIM}/${OFF}${FILTER}  ${DIM}(esc to clear)${OFF}"
+  elif [[ -n $FLASH ]]; then
+    buf+="  $FLASH$OFF"
+  else
+    buf+="  ${DIM}${#VIEW} themes${OFF}"
+  fi
+  if (( $#VIEW )); then
+    local pos="${DIM}${CUR}/${#VIEW}${OFF}"
+    clip_ansi "$pos" $inner
+    buf+=$'\e['$(( COLS - REPLY_WIDTH ))'G'"$REPLY"
+  fi
+
+  # --- list -----------------------------------------------------------
+  (( CUR < TOP )) && TOP=$CUR
+  (( CUR > TOP + LISTH - 1 )) && TOP=$(( CUR - LISTH + 1 ))
+  (( TOP < 1 )) && TOP=1
+
+  for (( i = TOP; i < TOP + LISTH; i++ )); do
+    buf+=$'\n\e[2K'
+    (( i > $#VIEW )) && continue
+    name=${VIEW[i]}
+    local dot=' '
+    [[ $name == $CURRENT ]] && dot='●'
+    clip_ansi "$name" $(( COLS - 8 ))
+    local label=$REPLY lw=$REPLY_WIDTH
+    spaces $(( COLS - lw - 6 )); local pad=$REPLY
+    if (( i == CUR )); then
+      buf+="${SEL}${ACC} ▌ ${OFF}${SEL}${BOLD}${label}${OFF}${SEL}${pad}${GRN}${dot}${OFF}${SEL}  ${OFF}"
+    else
+      buf+="   ${label}${pad}${GRN}${dot}${OFF}"
+    fi
+  done
+
+  # --- preview --------------------------------------------------------
+  rule; buf+=$'\n\e[2K'"$REPLY"
+
+  local -a plines=()
+  if (( $#VIEW )); then
+    name=${VIEW[CUR]}
+    local body=${PREVIEW[$name]:-}
+    if [[ -n $body ]]; then
+      plines=("${(@f)body}")
+    else
+      plines=("${DIM}(this theme produced no prompt — it may need a plugin)${OFF}")
+    fi
+    # right prompt rides on the last line, as it would in a real terminal
+    local right=${RPREVIEW[$name]:-}
+    if [[ -n $right && $#plines -le PVH ]]; then
+      local last=$#plines
+      clip_ansi "${plines[last]}" $(( COLS - 4 )); local lw=$REPLY_WIDTH lclip=$REPLY
+      clip_ansi "$right" $(( COLS - lw - 8 ))
+      if (( REPLY_WIDTH > 0 && lw + REPLY_WIDTH + 8 < COLS )); then
+        local rclip=$REPLY rw2=$REPLY_WIDTH
+        spaces $(( COLS - 4 - lw - rw2 ))
+        plines[last]="${lclip}${REPLY}${rclip}"
+      fi
+    fi
+  fi
+
+  for (( i = 1; i <= PVH; i++ )); do
+    buf+=$'\n\e[2K'
+    line=${plines[i]:-}
+    if (( i <= $#plines )); then
+      clip_ansi "$line" $(( COLS - 4 ))
+      buf+="  ${REPLY}${OFF}"
+    fi
+  done
+
+  rule; buf+=$'\n\e[2K'"$REPLY"
+
+  # --- footer ---------------------------------------------------------
+  buf+=$'\n\e[2K'
+  if (( SEARCHING )); then
+    buf+="  ${DIM}type to filter   ${OFF}⏎${DIM} accept   ${OFF}esc${DIM} cancel${OFF}"
+  else
+    buf+="  ${OFF}↑↓${DIM} move  ${OFF}/${DIM} search  ${OFF}⏎${DIM} apply  ${OFF}s${DIM} test-drive  ${OFF}r${DIM} random  ${OFF}q${DIM} quit${OFF}"
+  fi
+  buf+=$'\e[J'
+  print -rn -- "$buf"
+}
+
+# --------------------------------------------------------------------------
+# actions
+# --------------------------------------------------------------------------
+
+# Rewrite ZSH_THEME in .zshrc in place (pure zsh — no sed -i portability games).
+apply_theme() {
+  local theme=$1
+  [[ -r $ZSHRC ]] || die "no $ZSHRC to write to"
+
+  local backup=$ZSHRC.omz-theme.bak
+  command cp -p -- $ZSHRC $backup || die "could not back up $ZSHRC"
+
+  local -a lines=("${(@f)$(<$ZSHRC)}")
+  local -i replaced=0 i
+  for (( i = 1; i <= $#lines; i++ )); do
+    if [[ ${lines[i]} == [[:space:]]#ZSH_THEME=* ]]; then
+      if (( replaced )); then
+        lines[i]="# ${lines[i]}   # disabled by omz-theme"
+      else
+        lines[i]="ZSH_THEME=\"$theme\""
+        replaced=1
+      fi
+    fi
+  done
+
+  if (( ! replaced )); then
+    local -i at=0
+    for (( i = 1; i <= $#lines; i++ )); do
+      [[ ${lines[i]} == *'oh-my-zsh.sh'* ]] && { at=$i; break }
+    done
+    if (( at )); then
+      lines[at]=$'ZSH_THEME="'$theme$'"\n'${lines[at]}
+    else
+      lines+=("" "ZSH_THEME=\"$theme\"")
+    fi
+  fi
+
+  print -rl -- "${lines[@]}" > $ZSHRC.omz-theme.tmp || die "could not write $ZSHRC"
+  command mv -f $ZSHRC.omz-theme.tmp $ZSHRC || die "could not replace $ZSHRC"
+  CURRENT=$theme
+  print -r -- $backup
+}
+
+# Open an interactive shell running the highlighted theme, without touching
+# .zshrc. Sources the user's real config first, then overrides the theme.
+test_drive() {
+  local theme=$1
+  local dir=$CACHE/testdrive
+  local home=${OMZ_THEME_ZDOTDIR:-$HOME}
+  command mkdir -p $dir
+  # Setting ZDOTDIR makes zsh look for .zshenv here too, so forward that as well
+  # or the test shell would come up missing half the user's config.
+  {
+    print -r -- "# transient config written by omz-theme — safe to delete"
+    print -r -- "[[ -r ${(q)home}/.zshenv ]] && source ${(q)home}/.zshenv"
+  } > $dir/.zshenv
+  {
+    print -r -- "# transient config written by omz-theme — safe to delete"
+    print -r -- "ZDOTDIR=${(q)home}"
+    print -r -- "[[ -r ${(q)ZSHRC} ]] && source ${(q)ZSHRC}"
+    print -r -- "ZSH_THEME=${(q)theme}"
+    print -r -- "source ${(q)${THEME_PATH[$theme]}}"
+    print -r -- "print -P ''"
+    print -r -- "print -P '  %F{44}test-driving%f %B${theme}%b — type %Bexit%b to go back to the picker'"
+    print -r -- "print -P ''"
+  } > $dir/.zshrc
+
+  term_leave
+  ZDOTDIR=$dir command zsh -i
+  term_enter
+  term_size
+}
+
+# --------------------------------------------------------------------------
+# input
+# --------------------------------------------------------------------------
+
+typeset -g KEY=
+
+read_key() {
+  local k rest seq=
+  read -k 1 k 2>/dev/null || { KEY=quit; return }
+  if [[ $k == $'\e' ]]; then
+    while read -k 1 -t 0.03 rest 2>/dev/null; do
+      seq+=$rest
+      [[ $rest == [a-zA-Z~] ]] && break
+    done
+    case $seq in
+      '[A'|'OA')          KEY=up ;;
+      '[B'|'OB')          KEY=down ;;
+      '[C'|'OC')          KEY=right ;;
+      '[D'|'OD')          KEY=left ;;
+      '[H'|'OH'|'[1~')    KEY=home ;;
+      '[F'|'OF'|'[4~')    KEY=end ;;
+      '[5~')              KEY=pgup ;;
+      '[6~')              KEY=pgdn ;;
+      '')                 KEY=esc ;;
+      *)                  KEY=none ;;
+    esac
+  else
+    KEY=$k
+  fi
+}
+
+# --------------------------------------------------------------------------
+# main loop
+# --------------------------------------------------------------------------
+
+typeset -g APPLIED=
+
+tui() {
+  trap 'term_size; layout' WINCH
+  trap 'term_leave; exit 130' INT TERM
+
+  term_enter
+  term_size
+
+  while :; do
+    draw
+    read_key
+    FLASH=
+
+    if (( SEARCHING )); then
+      case $KEY in
+        $'\r'|$'\n')  SEARCHING=0 ;;
+        esc)          SEARCHING=0; FILTER=; refilter ;;
+        $'\177'|$'\b') FILTER=${FILTER[1,-2]}; refilter ;;
+        $'\x15')      FILTER=; refilter ;;                       # ctrl-u
+        up)           SEARCHING=0; (( CUR-- )); clamp ;;
+        down)         SEARCHING=0; (( CUR++ )); clamp ;;
+        none|left|right|home|end|pgup|pgdn) ;;
+        *)
+          [[ $KEY == [[:print:]] ]] && { FILTER+=$KEY; refilter }
+          ;;
+      esac
+      continue
+    fi
+
+    case $KEY in
+      q|$'\x03')  break ;;
+      esc)        if [[ -n $FILTER ]]; then FILTER=; refilter; else break; fi ;;
+      j|down)     (( CUR++ )); clamp ;;
+      k|up)       (( CUR-- )); clamp ;;
+      g|home)     CUR=1; TOP=1 ;;
+      G|end)      CUR=$#VIEW ;;
+      $'\x04'|pgdn) (( CUR += LISTH )); clamp ;;                 # ctrl-d
+      $'\x15'|pgup) (( CUR -= LISTH )); clamp ;;                 # ctrl-u
+      /)          SEARCHING=1 ;;
+      r)          (( $#VIEW )) && CUR=$(( RANDOM % $#VIEW + 1 )) ;;
+      s)          (( $#VIEW )) && { test_drive ${VIEW[CUR]}
+                                 FLASH="${DIM}back from ${OFF}${VIEW[CUR]}${DIM} — nothing written yet${OFF}" } ;;
+      $'\r'|$'\n')
+        (( $#VIEW )) || continue
+        APPLIED=${VIEW[CUR]}
+        break
+        ;;
+    esac
+  done
+
+  term_leave
+}
+
+# --------------------------------------------------------------------------
+# non-interactive entry points
+# --------------------------------------------------------------------------
+
+usage() {
+  print -r -- "omz-theme $OMZ_THEME_VERSION — a lite TUI theme selector for oh-my-zsh
+
+usage:
+  omz-theme                 launch the picker
+  omz-theme --set NAME      set a theme directly, no TUI
+  omz-theme --list          print every installed theme
+  omz-theme --current       print the theme in your .zshrc
+  omz-theme --preview NAME  render one theme's prompt to stdout
+  omz-theme --refresh       drop the preview cache and re-render
+  omz-theme --help          this
+
+keys:
+  ↑↓ / jk   move          /   filter          ⏎   apply and quit
+  g / G     top / bottom  r   jump to random  s   test-drive in a real shell
+  ctrl-d/u  page          esc clear filter    q   quit
+
+exit status:
+  0   a theme was applied     10  quit without applying
+so you can wire up:  alias omzt='omz-theme && exec zsh'"
+}
+
+main() {
+  case ${1:-} in
+    --render)
+      # internal: invoked as `zsh -f $SELF --render <zshdir> <customdir>`
+      render_all ${2:-$ZSH} ${3:-$ZSH_CUSTOM}
+      return 0
+      ;;
+    -h|--help) usage; return 0 ;;
+    --version) print -r -- "omz-theme $OMZ_THEME_VERSION"; return 0 ;;
+  esac
+
+  [[ -d $ZSH ]] || die "oh-my-zsh not found at $ZSH (set \$ZSH if it lives elsewhere)"
+  discover_themes
+  CURRENT=$(current_theme)
+
+  case ${1:-} in
+    --list)
+      local t
+      for t in $THEMES; do
+        [[ $t == $CURRENT ]] && print -r -- "* $t" || print -r -- "  $t"
+      done
+      return 0
+      ;;
+    --current) print -r -- "${CURRENT:-}"; return 0 ;;
+    --set)
+      local want=${2:-}
+      [[ -n $want ]] || die "--set needs a theme name"
+      [[ -n ${THEME_PATH[$want]:-} ]] || die "no such theme: $want"
+      local bak=$(apply_theme $want)
+      print -r -- "ZSH_THEME=\"$want\"  (backup: $bak)"
+      return 0
+      ;;
+    --refresh) command rm -f -- $CACHE/previews-* 2>/dev/null ;;
+    --preview)
+      local want=${2:-}
+      [[ -n $want ]] || die "--preview needs a theme name"
+      term_size
+      load_previews $COLS >/dev/null
+      print -r -- "${PREVIEW[$want]:-(no preview)}"
+      [[ -n ${RPREVIEW[$want]:-} ]] && print -r -- "${DIM}RPROMPT:${OFF} ${RPREVIEW[$want]}"
+      return 0
+      ;;
+    "") ;;
+    *) die "unknown option: $1 (try --help)" ;;
+  esac
+
+  [[ -t 0 && -t 1 ]] || die "not a terminal — try --list or --set NAME"
+
+  term_size
+  load_previews $COLS
+
+  VIEW=($THEMES)
+  CUR=${VIEW[(I)$CURRENT]}
+  (( CUR )) || CUR=1
+
+  layout                                  # open with the current theme centred
+  TOP=$(( CUR - LISTH / 2 ))
+  (( TOP < 1 )) && TOP=1
+
+  tui
+
+  if [[ -n $APPLIED ]]; then
+    local bak=$(apply_theme $APPLIED)
+    print -r -- ""
+    print -Pr -- "  %F{78}✔%f applied %B${APPLIED}%b to ${ZSHRC/#$HOME/~}"
+    print -Pr -- "  %F{242}backup at ${bak/#$HOME/~}%f"
+    print -Pr -- "  %F{242}reload with%f exec zsh"
+    print -r -- ""
+    return 0
+  fi
+  return 10
+}
+
+main "$@"
